@@ -565,6 +565,16 @@ ColorSpace :: enum u32 {
     extended_srgb_linear :: EXTENDED_SRGB_LINEAR;
 }
 
+PresentMode :: enum u8 {
+    FIFO      :: 0;
+    MAILBOX   :: 1;
+    IMMEDIATE :: 2;
+
+    fifo      :: FIFO;
+    mailbox   :: MAILBOX;
+    immediate :: IMMEDIATE;
+}
+
 // Win32 windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's message-pump thread.
 // Metal calls may use a render thread; synchronize CAMetalLayer access with native UI/layer changes.
 // The window/layer must outlive the device. Other calls follow the object-level threading contract below.
@@ -574,6 +584,7 @@ DeviceDesc :: struct {
     display:                       *void = null; // Unused on Windows/macOS; xcb_connection_t* on Linux.
     swapchain_format:              Format = .UNDEFINED;
     swapchain_color_space:         ColorSpace = .SRGB;
+    swapchain_present_mode:        PresentMode = .FIFO;
     desired_swapchain_image_count: u32 = 2; // Vulkan: 1..8 presentation contexts. Metal clamps to 2..3 drawables.
     steam_overlay_compatibility    := false; // macOS only: allow drawable texture views and use classic Metal presentation.
 
@@ -799,6 +810,10 @@ get_drawable_extent :: (device: *Device) -> u32x2 #foreign nographicsapi "?get_d
 // Call after wait_idle, outside an acquired frame. Unsupported pairs leave the current mode unchanged.
 // A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
 set_swapchain_format :: (device: *Device, format: Format, color_space: ColorSpace) -> Error #foreign nographicsapi "?set_swapchain_format@gpu@@YA?AW4Error@1@PEAUDevice@1@W4Format@1@W4ColorSpace@1@@Z";
+
+// Call after wait_idle, outside an acquired frame. Unsupported modes leave the current mode unchanged.
+// A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
+set_swapchain_present_mode :: (device: *Device, mode: PresentMode) -> Error #foreign nographicsapi "?set_swapchain_present_mode@gpu@@YA?AW4Error@1@PEAUDevice@1@W4PresentMode@1@@Z";
 
 create_timeline_semaphore :: (device: *Device, initial_value: u64 = 0) -> *TimelineSemaphore #foreign nographicsapi "?create_timeline_semaphore@gpu@@YAPEAUTimelineSemaphore@1@PEAUDevice@1@_K@Z";
 destroy_timeline_semaphore :: (semaphore: *TimelineSemaphore) -> void #foreign nographicsapi "?destroy_timeline_semaphore@gpu@@YAXPEAUTimelineSemaphore@1@@Z";
