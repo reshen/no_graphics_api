@@ -371,6 +371,13 @@ struct DeviceCaps
 
 enum class ColorSpace : uint32 { srgb, extended_srgb_linear };
 
+enum class PresentMode : uint8
+{
+    fifo,       // VSync on: tear-free, paced to display refresh (always supported).
+    mailbox,    // Low-latency tear-free: latest completed frame shown at VBlank; uncapped submission.
+    immediate,  // VSync off: presents without waiting for VBlank (may tear on Vulkan; composited tear-free on macOS).
+};
+
 // Win32 windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's message-pump thread.
 // Metal calls may use a render thread; synchronize CAMetalLayer access with native UI/layer changes.
 // The window/layer must outlive the device. Other calls follow the object-level threading contract below.
@@ -381,6 +388,7 @@ struct DeviceDesc
     void* display = nullptr; // Unused on Windows/macOS; xcb_connection_t* on Linux.
     Format swapchain_format = Format::undefined;
     ColorSpace swapchain_color_space = ColorSpace::srgb;
+    PresentMode swapchain_present_mode = PresentMode::fifo;
     uint32 desired_swapchain_image_count = 2; // Vulkan: 1..8 presentation contexts. Metal clamps to 2..3 drawables.
     bool steam_overlay_compatibility = false; // macOS only: allow drawable texture views and use classic Metal presentation.
     // Counts are capped to each family's capacity. A nonzero request requires that kind of queue to be available.
@@ -626,6 +634,9 @@ void destroy_device(Device* device) noexcept;
 // Call after wait_idle, outside an acquired frame. Unsupported pairs leave the current mode unchanged.
 // A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
 [[nodiscard]] Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept;
+// Call after wait_idle, outside an acquired frame. Unsupported modes leave the current mode unchanged.
+// A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
+[[nodiscard]] Error set_swapchain_present_mode(Device* device, PresentMode mode) noexcept;
 
 [[nodiscard]] TimelineSemaphore* create_timeline_semaphore(Device* device, uint64 initial_value = 0) noexcept;
 void destroy_timeline_semaphore(TimelineSemaphore* semaphore) noexcept;
