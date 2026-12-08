@@ -159,6 +159,28 @@ enum class Format : uint8
     undefined, // Must remain last; preceding values are concrete texture formats.
 };
 
+[[nodiscard]] constexpr Format srgb_view_pair(Format format) noexcept
+{
+    switch (format)
+    {
+    case Format::r8_srgb: return Format::r8_unorm;
+    case Format::r8_unorm: return Format::r8_srgb;
+    case Format::rg8_srgb: return Format::rg8_unorm;
+    case Format::rg8_unorm: return Format::rg8_srgb;
+    case Format::rgba8_srgb: return Format::rgba8_unorm;
+    case Format::rgba8_unorm: return Format::rgba8_srgb;
+    case Format::bgra8_srgb: return Format::bgra8_unorm;
+    case Format::bgra8_unorm: return Format::bgra8_srgb;
+    case Format::astc_4x4_srgb: return Format::astc_4x4_unorm;
+    case Format::astc_4x4_unorm: return Format::astc_4x4_srgb;
+    case Format::bc3_srgb: return Format::bc3_unorm;
+    case Format::bc3_unorm: return Format::bc3_srgb;
+    case Format::bc7_srgb: return Format::bc7_unorm;
+    case Format::bc7_unorm: return Format::bc7_srgb;
+    default: return Format::undefined;
+    }
+}
+
 struct TextureFormatInfo
 {
     uint32x2 block_extent = {};
@@ -317,8 +339,9 @@ enum class Stage : uint64
     color_output = 1ull << 7u,
     compute = 1ull << 8u,
     transfer = 1ull << 9u,
-    host = 1ull << 10u, // Barrier destination only, paired with host_read.
+    host = 1ull << 10u,
     all_commands = 1ull << 11u, // All GPU command stages; excludes host.
+    dispatch_indirect = 1ull << 12u, // Dispatch arguments only; indirect also includes draw arguments.
 };
 
 constexpr Stage operator|(Stage lhs, Stage rhs) noexcept
@@ -341,6 +364,7 @@ enum class Access : uint64
     index_read = 1ull << 9u,
     host_read = 1ull << 10u,
     descriptor_read = 1ull << 11u,
+    host_write = 1ull << 12u, // Only for host writes after submit. Submission already supplies the host-to-device dependency for earlier writes.
 };
 
 constexpr Access operator|(Access lhs, Access rhs) noexcept
@@ -359,36 +383,42 @@ struct DeviceCaps
     // Copy-only texture offsets/extents align to these texel-block counts, except at mip edges. Zero means whole mip levels only.
     uint32x3 copy_texture_granularity = {.x = 1, .y = 1, .z = 1};
     uint64 max_push_data_size = 0;
+    // Required GPU address alignment for draw and dispatch roots. The shared root layout still has 16-byte alignment.
+    uint64 root_alignment = 16;
     // Common element size for suballocating TextureHeap storage; every SizeAlign::align divides this value.
     uint64 texture_heap_alignment = 0;
     float timestamp_period_ns = 0.0f; // Nanoseconds per timestamp tick; zero when profiling is unavailable.
     uint32 sub_texel_precision_bits = 0; // Fractional filtering precision, for conservative sampled-field bounds.
     bool texture_compression_bc = false;
     bool texture_compression_astc = false;
-    bool storage_input_output16 = false;
+    bool storage_input_output16 = false; // 16-bit shader stage inputs/outputs; enabled on Vulkan only when advertised.
     bool indirect_mesh_draw = false;
+    bool storage_push_constant16 = false; // Vulkan-only capability; not needed for 16-bit members of GPU roots.
+    bool storage_root16 = false; // GPU roots can contain 16-bit floating-point and integer members.
 };
 
 enum class ColorSpace : uint32 { srgb, extended_srgb_linear };
 
-enum class PresentMode : uint8
+#if defined(__linux__)
+// Supply a display and exactly one native window handle. Keep extent current in drawable pixels on Wayland.
+struct LinuxWindow
 {
-    fifo,       // VSync on: tear-free, paced to display refresh (always supported).
-    mailbox,    // Low-latency tear-free: latest completed frame shown at VBlank; uncapped submission.
-    immediate,  // VSync off: presents without waiting for VBlank (may tear on Vulkan; composited tear-free on macOS).
+    void* display = nullptr; // wl_display* or Display*
+    void* wayland_surface = nullptr; // wl_surface*
+    unsigned long x11_window = 0; // Xlib Window
+    uint32x2 extent{};
 };
+#endif
 
-// Win32 windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's message-pump thread.
+// Vulkan windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's event thread.
 // Metal calls may use a render thread; synchronize CAMetalLayer access with native UI/layer changes.
 // The window/layer must outlive the device. Other calls follow the object-level threading contract below.
-// On Linux, display must additionally be set to the xcb_connection_t that owns window.
 struct DeviceDesc
 {
-    void* window = nullptr;  // HWND on Windows; CAMetalLayer* on macOS/iOS. xcb_window_t cast to void* on Linux. Null creates a headless device.
-    void* display = nullptr; // Unused on Windows/macOS; xcb_connection_t* on Linux.
+    void* window = nullptr; // HWND, LinuxWindow*, or CAMetalLayer*. Null creates a headless device.
     Format swapchain_format = Format::undefined;
     ColorSpace swapchain_color_space = ColorSpace::srgb;
-    PresentMode swapchain_present_mode = PresentMode::fifo;
+    bool vsync = true; // Vulkan FIFO when on, mailbox on Wayland or immediate elsewhere when off. iOS requires on.
     uint32 desired_swapchain_image_count = 2; // Vulkan: 1..8 presentation contexts. Metal clamps to 2..3 drawables.
     bool steam_overlay_compatibility = false; // macOS only: allow drawable texture views and use classic Metal presentation.
     // Counts are capped to each family's capacity. A nonzero request requires that kind of queue to be available.
@@ -418,11 +448,13 @@ struct TextureDesc
     uint32 layer_count = 1; // Vulkan array layers; cube faces are individual layers.
     Format format = Format::rgba8_unorm;
     bool mutable_format = false; // Allow format-compatible descriptor views, but could lose DCC.
+    bool srgb_views = false; // Allow just the paired sRGB/UNORM views; preserves Metal color compression.
     TextureUsage usage = TextureUsage::sampled;
 };
 
 struct RenderViewDesc
 {
+    Format format = Format::undefined; // Undefined inherits the texture format.
     uint32 mip_level = 0;
     uint32 slice = 0; // Physical array slice; cube faces are individual slices.
 };
@@ -531,7 +563,8 @@ struct DepthStencilState
 
 struct ShaderStage
 {
-    // Precompiled SPIR-V on Vulkan (4-byte-aligned words), metallib on Metal. Empty omits an optional stage.
+    // Precompiled .shader package on Vulkan (4-byte aligned), metallib on Metal. Empty omits an optional stage.
+    // Raw SPIR-V remains supported on native descriptor-heap devices.
     ByteSpan code = {};
     const char* entry_point = "main";
     // Metal compute/task/mesh dimensions must match the compiled numthreads. Vulkan uses the SPIR-V metadata.
@@ -635,22 +668,30 @@ void destroy_device(Device* device) noexcept;
 // A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
 [[nodiscard]] Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept;
 // Call after wait_idle, outside an acquired frame. Unsupported modes leave the current mode unchanged.
-// A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
-[[nodiscard]] Error set_swapchain_present_mode(Device* device, PresentMode mode) noexcept;
+[[nodiscard]] Error set_swapchain_vsync(Device* device, bool enabled) noexcept;
+// Request spacing between displayed frames, in nanoseconds (zero disables it). Returns whether the current swapchain supports it.
+[[nodiscard]] bool set_present_interval(Device* device, uint64 nanoseconds) noexcept;
 
 [[nodiscard]] TimelineSemaphore* create_timeline_semaphore(Device* device, uint64 initial_value = 0) noexcept;
 void destroy_timeline_semaphore(TimelineSemaphore* semaphore) noexcept;
 [[nodiscard]] uint64 timeline_completed_value(const TimelineSemaphore* semaphore) noexcept;
 void wait_timeline(TimelinePoint point) noexcept;
+// Host-only signaling; externally order increasing values. Do not race GPU signals on the same semaphore.
+// Order weakly ordered CPU stores before signaling.
+void signal_timeline(TimelinePoint point) noexcept;
 void wait_idle(Device* device) noexcept;
 
 // Acquire outside a render pass. Later buffers in the same presentation submission may also access the returned image.
 // submit_and_present prepares the image for presentation after all submitted buffers.
 // Empty while the drawable extent is zero. A nonempty acquire must be submitted with submit_and_present on queue zero.
 [[nodiscard]] SwapchainFrame acquire(CommandBuffer* commands) noexcept;
+#if defined(__APPLE__)
+// Borrow a CAMetalDisplayLink drawable from this device's layer. Retained until submission; uses ordinary presentation, ignoring the present interval.
+[[nodiscard]] SwapchainFrame acquire_metal_drawable(CommandBuffer* commands, void* drawable) noexcept;
+#endif
 void submit_and_present(Device* device, const SubmitDesc& desc) noexcept;
 
-// Every non-null returned pointer is 16-byte aligned. GPU heaps are raw blocks for application-side suballocation.
+// Every non-null returned pointer is 16-byte aligned. The GPU base also satisfies DeviceCaps::root_alignment.
 // Metal and Vulkan without device-address commands support at most 64 live GPU heaps per device.
 [[nodiscard]] GpuHeap create_gpu_heap(Device* device, uint64 byte_count, MemoryType memory = MemoryType::cpu_visible) noexcept;
 void destroy_gpu_heap(const GpuHeap& heap) noexcept;
@@ -674,6 +715,7 @@ void destroy_texture_heap(const TextureHeap& heap) noexcept;
 // Creates an uninitialized texture without recording GPU commands. Views and descriptors can be created before initialize_texture().
 [[nodiscard]] Texture* create_texture(Device* device, const TextureDesc& desc, const TextureHeap& heap, uint64 offset) noexcept;
 void destroy_texture(Texture* texture) noexcept;
+// Requires the texture's matching color or depth/stencil attachment usage; other texture usages do not apply to this view.
 [[nodiscard]] RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc = {}) noexcept;
 void destroy_render_view(RenderView* render_view) noexcept;
 // Descriptor slots form application-owned namespaces. Writes and copies require indices within capacity;
@@ -749,7 +791,7 @@ void set_depth_stencil(CommandBuffer* commands, const DepthStencilState& state) 
 // Bind graphics/mesh PSOs inside an active render pass; bind compute PSOs outside render passes.
 void bind_pso(CommandBuffer* commands, const PSO* pso) noexcept;
 
-// root uses the shared constant-buffer layout and a 16-byte-aligned GPU address, or nullptr for rootless shaders.
+// root uses the shared constant-buffer layout and a DeviceCaps::root_alignment-aligned GPU address, or nullptr for rootless shaders.
 // Retain its storage through GPU completion.
 // Finish CPU writes before submission; wait for prior GPU users before overwriting. Synchronize GPU writes before consuming the root.
 // Storage is application-owned; these commands do not copy root bytes or allocate memory.

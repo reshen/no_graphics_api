@@ -40,9 +40,9 @@ create_texture_allocator :: (device: *Device, heap: TextureHeap, max_textures: u
     return texture_allocator;
 }
 
-create_bump_allocator :: (storage: GpuCpuRange(u8)) -> BumpAllocator {
+create_bump_allocator :: (storage: GpuCpuRange(u8), root_alignment: u64 = 256) -> BumpAllocator {
     gpu_bump_allocator: BumpAllocator;
-    BumpAllocator.Constructor(*gpu_bump_allocator, storage);
+    BumpAllocator.Constructor(*gpu_bump_allocator, storage, root_alignment);
     assert_range_is_valid(gpu_bump_allocator.storage_);
     return gpu_bump_allocator;
 }
@@ -65,6 +65,20 @@ gpu_alloc :: (bump_allocator: *BumpAllocator, size: u64) -> GpuCpuRange(u8) {
 // Use this when you know the type you want to subsequently populate
 gpu_alloc :: (bump_allocator: *BumpAllocator, $T: Type) -> GpuCpuRange(T) {
     result := cast,force(GpuCpuRange(T)) BumpAllocator.allocate(bump_allocator, size_of(T));
+    assert_range_is_valid(result);
+    return result;
+}
+
+// Use this when you want a block of bytes aligned for a GPU root
+gpu_alloc_root :: (bump_allocator: *BumpAllocator, size: u64) -> GpuCpuRange(u8) {
+    result := BumpAllocator.allocate_root(bump_allocator, size);
+    assert_range_is_valid(result);
+    return result;
+}
+
+// Use this when you know the GPU root type you want to subsequently populate
+gpu_alloc_root :: (bump_allocator: *BumpAllocator, $T: Type) -> GpuCpuRange(T) {
+    result := cast,force(GpuCpuRange(T)) BumpAllocator.allocate_root(bump_allocator, size_of(T));
     assert_range_is_valid(result);
     return result;
 }

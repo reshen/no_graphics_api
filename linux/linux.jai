@@ -483,6 +483,7 @@ Stage :: enum u64 {
     TRANSFER            :: 512;
     HOST                :: 1024;
     ALL_COMMANDS        :: 2048;
+    DISPATCH_INDIRECT   :: 4096;
 
     none                :: NONE;
     indirect            :: INDIRECT;
@@ -497,6 +498,7 @@ Stage :: enum u64 {
     transfer            :: TRANSFER;
     host                :: HOST;
     all_commands        :: ALL_COMMANDS;
+    dispatch_indirect   :: DISPATCH_INDIRECT;
 }
 
 Access :: enum u64 {
@@ -513,6 +515,7 @@ Access :: enum u64 {
     INDEX_READ          :: 512;
     HOST_READ           :: 1024;
     DESCRIPTOR_READ     :: 2048;
+    HOST_WRITE          :: 4096;
 
     none                :: NONE;
     transfer_read       :: TRANSFER_READ;
@@ -527,6 +530,7 @@ Access :: enum u64 {
     index_read          :: INDEX_READ;
     host_read           :: HOST_READ;
     descriptor_read     :: DESCRIPTOR_READ;
+    host_write          :: HOST_WRITE;
 }
 
 DeviceCaps :: struct {
@@ -542,14 +546,19 @@ DeviceCaps :: struct {
     copy_texture_granularity: u32x3;
     max_push_data_size:       u64 = 0;
 
+    // Required GPU address alignment for draw and dispatch roots. The shared root layout still has 16-byte alignment.
+    root_alignment:           u64 = 16;
+
     // Common element size for suballocating TextureHeap storage; every SizeAlign::align divides this value.
     texture_heap_alignment:   u64 = 0;
     timestamp_period_ns:      float = 0.0; // Nanoseconds per timestamp tick; zero when profiling is unavailable.
     sub_texel_precision_bits: u32 = 0; // Fractional filtering precision, for conservative sampled-field bounds.
     texture_compression_bc    := false;
     texture_compression_astc  := false;
-    storage_input_output16    := false;
+    storage_input_output16    := false; // 16-bit shader stage inputs/outputs; enabled on Vulkan only when advertised.
     indirect_mesh_draw        := false;
+    storage_push_constant16   := false; // Vulkan-only capability; not needed for 16-bit members of GPU roots.
+    storage_root16            := false; // GPU roots can contain 16-bit floating-point and integer members.
 }
 
 ColorSpace :: enum u32 {
@@ -559,26 +568,22 @@ ColorSpace :: enum u32 {
     extended_srgb_linear :: EXTENDED_SRGB_LINEAR;
 }
 
-PresentMode :: enum u8 {
-    FIFO      :: 0;
-    MAILBOX   :: 1;
-    IMMEDIATE :: 2;
-
-    fifo      :: FIFO;
-    mailbox   :: MAILBOX;
-    immediate :: IMMEDIATE;
+// Supply a display and exactly one native window handle. Keep extent current in drawable pixels on Wayland.
+LinuxWindow :: struct {
+    display:         *void = null; // wl_display* or Display*
+    wayland_surface: *void = null; // wl_surface*
+    x11_window:      u64 = 0; // Xlib Window
+    extent:          u32x2;
 }
 
-// Win32 windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's message-pump thread.
+// Vulkan windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's event thread.
 // Metal calls may use a render thread; synchronize CAMetalLayer access with native UI/layer changes.
 // The window/layer must outlive the device. Other calls follow the object-level threading contract below.
-// On Linux, display must additionally be set to the xcb_connection_t that owns window.
 DeviceDesc :: struct {
-    window:                        *void = null; // HWND on Windows; CAMetalLayer* on macOS/iOS. xcb_window_t cast to void* on Linux. Null creates a headless device.
-    display:                       *void = null; // Unused on Windows/macOS; xcb_connection_t* on Linux.
+    window:                        *void = null; // HWND, LinuxWindow*, or CAMetalLayer*. Null creates a headless device.
     swapchain_format:              Format = .UNDEFINED;
     swapchain_color_space:         ColorSpace = .SRGB;
-    swapchain_present_mode:        PresentMode = .FIFO;
+    vsync                          := true; // Vulkan FIFO when on, mailbox on Wayland or immediate elsewhere when off. iOS requires on.
     desired_swapchain_image_count: u32 = 2; // Vulkan: 1..8 presentation contexts. Metal clamps to 2..3 drawables.
     steam_overlay_compatibility    := false; // macOS only: allow drawable texture views and use classic Metal presentation.
 
@@ -605,10 +610,12 @@ TextureDesc :: struct {
     layer_count:    u32 = 1; // Vulkan array layers; cube faces are individual layers.
     format:         Format = .RGBA8_UNORM;
     mutable_format  := false; // Allow format-compatible descriptor views, but could lose DCC.
+    srgb_views      := false; // Allow just the paired sRGB/UNORM views; preserves Metal color compression.
     usage:          TextureUsage = .SAMPLED;
 }
 
 RenderViewDesc :: struct {
+    format:    Format = .UNDEFINED; // Undefined inherits the texture format.
     mip_level: u32 = 0;
     slice:     u32 = 0; // Physical array slice; cube faces are individual slices.
 }
@@ -705,7 +712,8 @@ DepthStencilState :: struct {
 }
 
 ShaderStage :: struct {
-    // Precompiled SPIR-V on Vulkan (4-byte-aligned words), metallib on Metal. Empty omits an optional stage.
+    // Precompiled .shader package on Vulkan (4-byte aligned), metallib on Metal. Empty omits an optional stage.
+    // Raw SPIR-V remains supported on native descriptor-heap devices.
     code:             ByteSpan;
     entry_point:      *u8 = "main";
 
@@ -806,25 +814,32 @@ get_drawable_extent :: (device: *Device) -> u32x2 #foreign libnographicsapi "_ZN
 set_swapchain_format :: (device: *Device, format: Format, color_space: ColorSpace) -> Error #foreign libnographicsapi "_ZN3gpu20set_swapchain_formatEPNS_6DeviceENS_6FormatENS_10ColorSpaceE";
 
 // Call after wait_idle, outside an acquired frame. Unsupported modes leave the current mode unchanged.
-// A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
-set_swapchain_present_mode :: (device: *Device, mode: PresentMode) -> Error #foreign libnographicsapi "_ZN3gpu26set_swapchain_present_modeEPNS_6DeviceENS_11PresentModeE";
+set_swapchain_vsync :: (device: *Device, enabled: bool) -> Error #foreign libnographicsapi "_ZN3gpu19set_swapchain_vsyncEPNS_6DeviceEb";
+
+// Request spacing between displayed frames, in nanoseconds (zero disables it). Returns whether the current swapchain supports it.
+set_present_interval :: (device: *Device, nanoseconds: u64) -> bool #foreign libnographicsapi "_ZN3gpu20set_present_intervalEPNS_6DeviceEm";
 
 create_timeline_semaphore :: (device: *Device, initial_value: u64 = 0) -> *TimelineSemaphore #foreign libnographicsapi "_ZN3gpu25create_timeline_semaphoreEPNS_6DeviceEm";
 destroy_timeline_semaphore :: (semaphore: *TimelineSemaphore) -> void #foreign libnographicsapi "_ZN3gpu26destroy_timeline_semaphoreEPNS_17TimelineSemaphoreE";
 timeline_completed_value :: (semaphore: *TimelineSemaphore) -> u64 #foreign libnographicsapi "_ZN3gpu24timeline_completed_valueEPKNS_17TimelineSemaphoreE";
 wait_timeline :: (point: TimelinePoint) -> void #foreign libnographicsapi "_ZN3gpu13wait_timelineENS_13TimelinePointE";
+
+// Host-only signaling; externally order increasing values. Do not race GPU signals on the same semaphore.
+// Order weakly ordered CPU stores before signaling.
+signal_timeline :: (point: TimelinePoint) -> void #foreign libnographicsapi "_ZN3gpu15signal_timelineENS_13TimelinePointE";
 wait_idle :: (device: *Device) -> void #foreign libnographicsapi "_ZN3gpu9wait_idleEPNS_6DeviceE";
 
 // Acquire outside a render pass. Later buffers in the same presentation submission may also access the returned image.
 // submit_and_present prepares the image for presentation after all submitted buffers.
 // Empty while the drawable extent is zero. A nonempty acquire must be submitted with submit_and_present on queue zero.
 acquire :: (commands: *CommandBuffer) -> SwapchainFrame #foreign libnographicsapi "_ZN3gpu7acquireEPNS_13CommandBufferE";
+
 submit_and_present :: (device: *Device, desc: *SubmitDesc) -> void #foreign libnographicsapi "_ZN3gpu18submit_and_presentEPNS_6DeviceERKNS_10SubmitDescE";
 submit_and_present :: (device: *Device, desc: SubmitDesc) #no_context {
     submit_and_present(device, *desc);
 }
 
-// Every non-null returned pointer is 16-byte aligned. GPU heaps are raw blocks for application-side suballocation.
+// Every non-null returned pointer is 16-byte aligned. The GPU base also satisfies DeviceCaps::root_alignment.
 // Metal and Vulkan without device-address commands support at most 64 live GPU heaps per device.
 create_gpu_heap :: (device: *Device, byte_count: u64, memory: MemoryType = .CPU_VISIBLE) -> GpuHeap #foreign libnographicsapi "_ZN3gpu15create_gpu_heapEPNS_6DeviceEmNS_10MemoryTypeE";
 destroy_gpu_heap :: (heap: *GpuHeap) -> void #foreign libnographicsapi "_ZN3gpu16destroy_gpu_heapERKNS_7GpuHeapE";
@@ -858,6 +873,8 @@ create_texture :: (device: *Device, desc: TextureDesc, heap: TextureHeap, offset
     return create_texture(device, *desc, *heap, offset);
 }
 destroy_texture :: (texture: *Texture) -> void #foreign libnographicsapi "_ZN3gpu15destroy_textureEPNS_7TextureE";
+
+// Requires the texture's matching color or depth/stencil attachment usage; other texture usages do not apply to this view.
 create_render_view :: (texture: *Texture, desc: *RenderViewDesc) -> *RenderView #foreign libnographicsapi "_ZN3gpu18create_render_viewEPNS_7TextureERKNS_14RenderViewDescE";
 create_render_view :: (texture: *Texture, desc: RenderViewDesc) -> *RenderView #no_context {
     return create_render_view(texture, *desc);
@@ -975,7 +992,7 @@ set_depth_stencil :: (commands: *CommandBuffer, state: DepthStencilState) #no_co
 // Bind graphics/mesh PSOs inside an active render pass; bind compute PSOs outside render passes.
 bind_pso :: (commands: *CommandBuffer, pso: *PSO) -> void #foreign libnographicsapi "_ZN3gpu8bind_psoEPNS_13CommandBufferEPKNS_3PSOE";
 
-// root uses the shared constant-buffer layout and a 16-byte-aligned GPU address, or nullptr for rootless shaders.
+// root uses the shared constant-buffer layout and a DeviceCaps::root_alignment-aligned GPU address, or nullptr for rootless shaders.
 // Retain its storage through GPU completion.
 // Finish CPU writes before submission; wait for prior GPU users before overwriting. Synchronize GPU writes before consuming the root.
 // Storage is application-owned; these commands do not copy root bytes or allocate memory.
@@ -994,25 +1011,31 @@ draw_meshlets :: (commands: *CommandBuffer, root: *void, group_count: u32x3) -> 
 draw_meshlets_indirect :: (commands: *CommandBuffer, root: *void, arguments: GpuRange, draw_count: u32 = 1, stride: u32 = 0) -> void #foreign libnographicsapi "_ZN3gpu22draw_meshlets_indirectEPNS_13CommandBufferEPKvNS_8GpuRangeEjj";
 
 BumpAllocator :: struct {
-    alignment: u64 : 16;
+    alignment:       u64 : 16;
 
     // Storage must be nonempty, expose at least one address, and align every exposed address to 16 bytes.
-    Constructor :: (this: *BumpAllocator, storage: GpuCpuRange(u8)) -> void #cpp_method #foreign libnographicsapiutility_allocators "_ZN3gpu13BumpAllocatorC1ENS_11GpuCpuRangeIhEE";
+    // Pass DeviceCaps::root_alignment for tightly packed roots. 256 satisfies every supported device.
+    Constructor :: (this: *BumpAllocator, storage: GpuCpuRange(u8), root_alignment: u64 = 256) -> void #cpp_method #foreign libnographicsapiutility_allocators "_ZN3gpu13BumpAllocatorC1ENS_11GpuCpuRangeIhEEm";
 
     // The request must be nonzero. Reservations are rounded up to 16 bytes; an empty allocation reports exhausted storage.
     allocate :: (this: *BumpAllocator, byte_size: u64) -> GpuCpuRange(u8) #cpp_method #foreign libnographicsapiutility_allocators "_ZN3gpu13BumpAllocator8allocateEm";
 
+    // Reserves one GPU root or a block starting with one. Only the GPU address requires the stricter alignment.
+    root_padding :: (this: *BumpAllocator) -> u64 #cpp_method #foreign libnographicsapiutility_allocators "_ZNK3gpu13BumpAllocator12root_paddingEv";
+    allocate_root :: (this: *BumpAllocator, byte_size: u64) -> GpuCpuRange(u8) #cpp_method #foreign libnographicsapiutility_allocators "_ZN3gpu13BumpAllocator13allocate_rootEm";
+
     // Intended for concurrent bump allocation from worker threads. Successful concurrent calls to allocate_atomic() return disjoint ranges.
     // The request must be nonzero. Reservations are rounded up to 16 bytes; an empty allocation reports exhausted storage.
-    // Every other operation, including allocate(), reset(), move construction/assignment, and destruction, requires exclusive access.
+    // Every other operation, including allocate(), allocate_root(), reset(), move construction/assignment, and destruction, requires exclusive access.
     // None may execute concurrently with allocate() or allocate_atomic().
     allocate_atomic :: (this: *BumpAllocator, byte_size: u64) -> GpuCpuRange(u8) #cpp_method #foreign libnographicsapiutility_allocators "_ZN3gpu13BumpAllocator15allocate_atomicEm";
 
     // Reset invalidates every previous allocation.
     reset :: (this: *BumpAllocator) -> void #cpp_method #foreign libnographicsapiutility_allocators "_ZN3gpu13BumpAllocator5resetEv";
 
-    storage_:  GpuCpuRange(u8);
-    offset_:   u64 = 0;
+    storage_:        GpuCpuRange(u8);
+    root_alignment_: u64;
+    offset_:         u64 = 0;
 }
 
 // Stores one trivial noexcept void callback in StorageSize inline bytes. Clear before setting a new callback.
@@ -1234,7 +1257,7 @@ UploadQueue :: struct {
 
     begin :: (this: *UploadQueue) -> *CommandBuffer #cpp_method #foreign libnographicsapiutility_uploads "_ZN3gpu11UploadQueue5beginEv";
     wait_oldest :: (this: *UploadQueue) -> void #cpp_method #foreign libnographicsapiutility_uploads "_ZN3gpu11UploadQueue11wait_oldestEv";
-    reserve :: (this: *UploadQueue, byte_size: u64) -> GpuCpuRange(u8) #cpp_method #foreign libnographicsapiutility_uploads "_ZN3gpu11UploadQueue7reserveEm";
+    reserve :: (this: *UploadQueue, byte_size: u64, gpu_alignment: u64 = alignment) -> GpuCpuRange(u8) #cpp_method #foreign libnographicsapiutility_uploads "_ZN3gpu11UploadQueue7reserveEmm";
     begin_compute :: (this: *UploadQueue, byte_size: u64) -> GpuCpuRange(u8) #cpp_method #foreign libnographicsapiutility_uploads "_ZN3gpu11UploadQueue13begin_computeEm";
     end_compute :: (this: *UploadQueue) -> void #cpp_method #foreign libnographicsapiutility_uploads "_ZN3gpu11UploadQueue11end_computeEv";
 
