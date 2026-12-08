@@ -51,8 +51,8 @@ reset_bump_allocator :: inline (bump_allocator: *BumpAllocator) {
     BumpAllocator.reset(bump_allocator);
 }
 
-assert_range_is_valid :: inline (range: GpuCpuRange($T)) {
-    assert(range.size > 0 && range.cpu != null && range.gpu != null, "Invalid GpuCpuRange: %", range);
+assert_range_is_valid :: inline (range: GpuCpuRange($T), loc := #caller_location) {
+    assert(range.size > 0 && range.cpu != null && range.gpu != null, "Invalid GpuCpuRange: %", range, loc = loc);
 }
 
 // Use this when you just want a block of bytes
