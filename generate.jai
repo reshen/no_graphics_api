@@ -47,7 +47,11 @@ build_no_graphics_api :: (build_type: string) -> bool {
 
     assert(build_type == "Debug" || build_type == "Release");
 
-    BUILD_PATH := "NoGraphicsAPI/build";
+    #if OS == .LINUX || OS == .MACOS {
+        BUILD_PATH := tprint("NoGraphicsAPI/build/%", build_type);
+    } else {
+        BUILD_PATH := "NoGraphicsAPI/build";
+    }
     make_directory_if_it_does_not_exist(BUILD_PATH, true);
     absolute_build_path := get_absolute_path(BUILD_PATH);
 
@@ -155,14 +159,12 @@ generate_bindings :: () -> bool {
         array_add(*opts.libraries, Library.{filename="NoGraphicsAPIUtility_textures"});
         array_add(*opts.libraries, Library.{filename="NoGraphicsAPIUtility_uploads"});
     } else #if OS == .MACOS {
-        //
-        // IMPORTANT NOTE: 
-        //
-        // In order for the static library symbols to resolve, you need to modify jai's Bindings_Generator/module.jai.
-        // Update Bindings_Generator/module.jai's behavior for static libraries in the `os_load_library` function,
-        // replacing `os_get_symbol_names_from_file_fixed_and_cached` with `os_get_symbol_names_from_file`.  
-        // In jai beta 2-030, that's line 8773. Thanks to @vik in discord for this fix.
-        //
+        // On macOS, Jai's Executable_Formats/ar.jai already strips one leading '_' from BSD static
+        // archive symbols, while Bindings_Generator's os_get_symbol_names_from_file_fixed_and_cached
+        // calls fix_macos_foreign_name to strip a second leading '_'. That breaks matching against
+        // clang's C++ mangled names (_Z...). prepopulate_macos_static_library_symbol_cache() loads
+        // the archive symbols via os_get_symbol_names_from_file() into library_symbol_cache before
+        // generate_bindings() runs so no second '_' is stripped.
         platform = "macos";
         array_add(*opts.library_search_paths, path_join(get_absolute_path(platform), build_type, "lib"));
         array_add(*opts.libraries, Library.{filename="libNoGraphicsAPI"});
@@ -187,7 +189,6 @@ generate_bindings :: () -> bool {
     array_add(*opts.source_files, path_join(utility_libs_include_dir, "NoGraphicsAPIUtility", "heap_allocator.hpp"));
     array_add(*opts.source_files, path_join(utility_libs_include_dir, "NoGraphicsAPIUtility", "texture_allocator.hpp"));
     array_add(*opts.source_files, path_join(utility_libs_include_dir, "NoGraphicsAPIUtility", "texture_upload.hpp"));
-    array_add(*opts.source_files, path_join(utility_libs_include_dir, "NoGraphicsAPIUtility", "bump_allocator.hpp"));
     // array_add(*opts.source_files, path_join(utility_libs_include_dir, "NoGraphicsAPIUtility", "math.hpp"));
     array_add(*opts.source_files, path_join(utility_libs_include_dir, "NoGraphicsAPIUtility", "upload_queue.hpp"));
 
@@ -200,8 +201,7 @@ generate_bindings :: () -> bool {
     array_add(*opts.flatten_namespaces, "gpu");
 
     opts.log_stripped_declarations = true;
-    // NOTE: intentionally excluded Strip_Flags.SYMBOLS_WITH_UNKNOWN_FOREIGN_LIBS since that's how we can tell what the
-    // actual symbol name is when looking at the generated bindings jai file
+    // Strip declarations whose foreign symbols could not be matched to any library, as well as va_list functions.
     opts.strip_flags = Strip_Flags.SYMBOLS_WITH_UNKNOWN_FOREIGN_LIBS | Strip_Flags.FUNCTIONS_WITH_VALIST;
     opts.visitor = visitor;
 
@@ -218,6 +218,10 @@ generate_bindings :: () -> bool {
         output_filename = "macos/macos.jai";
     } else {
         assert(false, "TODO: need to add platform support");
+    }
+
+    #if OS == .MACOS {
+        prepopulate_macos_static_library_symbol_cache(opts);
     }
 
     return generate_bindings(opts, output_filename);
@@ -344,15 +348,67 @@ find_first_clang_cpp_include_path :: () -> string {
 
     lines := split(error_string, "\n");
     include_dir: string;
+    in_search_list := false;
     for lines {
-        if it == "#include <...> search starts here:" && it_index + 1 < lines.count {
-            include_dir = trim(lines[it_index + 1]);
+        trimmed := trim(it);
+        if trimmed == "#include <...> search starts here:" {
+            in_search_list = true;
+            continue;
+        }
+        if !in_search_list continue;
+        if trimmed == "End of search list." break;
+
+        if file_exists(tprint("%/initializer_list", trimmed)) {
+            include_dir = trimmed;
             break;
         }
     }
-    assert(include_dir.count > 0);
+    assert(include_dir.count > 0, "Could not find C++ stdlib include path containing 'initializer_list' in clang++ search paths");
 
     return include_dir;
+}
+
+#if OS == .MACOS {
+prepopulate_macos_static_library_symbol_cache :: (opts: Generate_Bindings_Options) {
+    // Pre-populate Bindings_Generator.library_symbol_cache using os_get_symbol_names_from_file()
+    // so BSD archive symbols on macOS keep their single leading '_' (matching clang mangled names).
+    for lib: opts.libraries {
+        found := false;
+        for search_path: opts.library_search_paths {
+            raw_path := ifx search_path then join(search_path, "/", lib.filename, ".a") else join(lib.filename, ".a");
+            if !file_exists(raw_path) continue;
+
+            success, symbol_names := os_get_symbol_names_from_file(raw_path);
+            assert(success && symbol_names.count > 0, "Failed to read symbols from static library '%'", raw_path);
+
+            // Future-proofing guard: if Executable_Formats/ar.jai stops stripping the Mach-O leading '_',
+            // C++ mangled symbols will start with "__Z" and need one leading '_' stripped to match clang.
+            has_double_underscore_cxx := false;
+            for symbol_names {
+                if begins_with(it, "__Z") {
+                    has_double_underscore_cxx = true;
+                    break;
+                }
+            }
+            if has_double_underscore_cxx {
+                for * symbol_names {
+                    if begins_with(it.*, "_") advance(it);
+                }
+            }
+
+            entry := Library_Symbols.{
+                os = opts.os,
+                cpu = opts.cpu,
+                full_path = join(raw_path, "\0"),
+                symbol_names = symbol_names,
+            };
+            array_add(*library_symbol_cache, entry);
+            found = true;
+            break;
+        }
+        assert(found, "Could not find static library '%.a' in library_search_paths", lib.filename);
+    }
+}
 }
 
 // clang-format off
