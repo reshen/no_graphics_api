@@ -455,7 +455,11 @@ FOOTER :: #string EOF
     libnographicsapiutility_allocators :: #library,no_dll "Release/lib/libNoGraphicsAPIUtility_allocators";
     libnographicsapiutility_textures :: #library,no_dll "Release/lib/libNoGraphicsAPIUtility_textures";
 }
-libcxx :: #library,system,link_always "libc++";
+libcxx       :: #library,system,link_always "libc++";
+Metal        :: #library,system,link_always "Metal";
+Foundation   :: #library,system,link_always "Foundation";
+QuartzCore   :: #library,system,link_always "QuartzCore";
+CoreGraphics :: #library,system,link_always "CoreGraphics";
 EOF
 } else {
     assert(false, "TODO: need to add platform support");
